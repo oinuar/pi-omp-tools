@@ -340,7 +340,7 @@ async function ripgrepSearch(
 			// rg: "regex parse error:\n <pattern>\n ^\nerror: unclosed group" — the
 			// Rust-regex-style message is the final line (OMP surfaces it verbatim).
 			const lines = result.stderr.split("\n").map(l => l.trim()).filter(Boolean);
-			if (/^regex(?: parse)? error:/i.test(lines[0] ?? "")) {
+			if (/^(?:rg:\s*)?regex(?: parse)? error:/i.test(lines[0] ?? "")) {
 				const message = lines[lines.length - 1]?.replace(/^error:\s*/i, "") || "invalid pattern";
 				throw new ToolError(`Invalid regex: ${message}`);
 			}

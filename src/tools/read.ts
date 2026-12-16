@@ -45,6 +45,29 @@ interface TextSelector {
  */
 const DEFAULT_READ_LINES = 300;
 const MAX_READ_LINES = 3000;
+const MAX_CONSECUTIVE_READS = 1;
+
+/** Process-global guard against repeatedly reading the same target. */
+const READ_LOOP_KEY = Symbol.for("omp-tools.read-loop.v1");
+interface ReadLoopTracker {
+	target?: string;
+	count: number;
+}
+const readLoopGlobal = globalThis as Record<PropertyKey, unknown>;
+readLoopGlobal[READ_LOOP_KEY] ??= { count: 0 } satisfies ReadLoopTracker;
+const readLoop = readLoopGlobal[READ_LOOP_KEY] as ReadLoopTracker;
+
+function guardConsecutiveRead(target: string, shownPath: string): void {
+	readLoop.count = readLoop.target === target ? readLoop.count + 1 : 1;
+	readLoop.target = target;
+	if (readLoop.count > MAX_CONSECUTIVE_READS) {
+		throw new ToolError(
+			`Read declined: \"${shownPath}\" has been read more than ${MAX_CONSECUTIVE_READS} times in a row. ` +
+				"The read tool reads 300 lines by default. Paginate with line-range selectors " +
+				"(for example, append :301-600, then :601-900) instead of repeating the same read.",
+		);
+	}
+}
 
 /** Bracket context around an explicit single range (OMP read-format constants). */
 const RANGE_LEADING_CONTEXT_LINES = 1;
@@ -700,14 +723,25 @@ async function readUrl(rawUrl: string, signal?: AbortSignal): Promise<ToolResult
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
-export async function executeRead(rawPath: string, ctx?: ToolCtx, signal?: AbortSignal): Promise<ToolResult> {
+export async function executeRead(
+	rawPath: string,
+	ctx?: ToolCtx,
+	signal?: AbortSignal,
+): Promise<ToolResult> {
 	const cwd = ctx?.cwd ?? process.cwd();
 	const trimmed = rawPath.trim().replace(/^@/, "");
 
-	if (/^https?:\/\//i.test(trimmed)) return readUrl(trimmed, signal);
+	if (/^https?:\/\//i.test(trimmed)) {
+		const parsed = parseUrlTarget(trimmed);
+		const selectorKey = parsed.selector ? JSON.stringify(parsed.selector) : "";
+		guardConsecutiveRead(`url:${parsed.url}:${selectorKey}`, parsed.url);
+		return readUrl(trimmed, signal);
+	}
 
 	const target = await resolveTarget(trimmed, cwd);
 	const shownPath = displayPath(target.abs, cwd);
+	const selectorKey = target.selectors.map(selector => selector.trim()).join(":");
+	guardConsecutiveRead(`${target.abs}:${selectorKey}?${target.query.toString()}`, shownPath);
 	const stat = await statOrNull(target.abs);
 	if (!stat) {
 		const parent = path.dirname(target.abs);

@@ -13,7 +13,7 @@ import {
 	SEARCH_DESCRIPTION,
 	WRITE_DESCRIPTION,
 } from "./descriptions.ts";
-import type { PiApi, ToolUpdate } from "./host.ts";
+import { type PiApi, type ToolUpdate } from "./host.ts";
 import { ensurePromptContract, registeredTools, stampReadGroup } from "./registry.ts";
 import {
 	editRenderers,

@@ -267,6 +267,14 @@ test("edit: unknown tag is rejected with current tag hint", async () => {
 });
 
 test("edit: overlap and colonless PUT are rejected; bodyless PUT auto-cuts; noop is diagnosed", async () => {
+	// Isolate this test's independent read scenarios from the process-global read-loop guard.
+	const readLoop = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("omp-tools.read-loop.v1")] as
+		| { target?: string; count: number }
+		| undefined;
+	if (readLoop) {
+		readLoop.target = undefined;
+		readLoop.count = 0;
+	}
 	const dir = await makeTempDir();
 	const file = path.join(dir, "y.txt");
 	await fs.writeFile(file, "a\nb\nc\n");
@@ -281,6 +289,11 @@ test("edit: overlap and colonless PUT are rejected; bodyless PUT auto-cuts; noop
 	assert.match(autoCut, /Interpreted an empty `PUT` body as deletion/);
 	assert.equal(await fs.readFile(file, "utf8"), "a\nc\n");
 	// Noop: body byte-identical to the targeted line.
+	// The edit above is a separate scenario; reset the process-global read guard before its fresh read.
+	if (readLoop) {
+		readLoop.target = undefined;
+		readLoop.count = 0;
+	}
 	const freshTag = tagOf(text(await executeRead(file, { cwd: dir })));
 	const noop = text(await executeEdit(`[y.txt#${freshTag}]\nPUT 1.=1:\n+a`, { cwd: dir }));
 	assert.match(noop, /produced no change/);
@@ -1036,7 +1049,7 @@ test("BUG2 regression: URL selector parsing (bare domain, trailing slash, port)"
 	assert.equal(ambiguous.selector, null);
 });
 
-test("read-group tracker: stamping, breaks, and session scoping", async () => {
+test("read: stamping, breaks, and session scoping", async () => {
 	// Re-wire the contract handlers onto this test's fakePi: an earlier test
 	// already consumed the once-per-process guard.
 	delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("omp-tools.contract.v1")];
@@ -1058,9 +1071,11 @@ test("read-group tracker: stamping, breaks, and session scoping", async () => {
 		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
 	};
 	const dir = await makeTempDir();
-	const file = path.join(dir, "g.txt");
-	await fs.writeFile(file, "hello\n");
 	const readGroup = async (toolCallId: string) => {
+		// Use a distinct target for each read. This test exercises read-group
+		// stamping, not the process-global repeated-target guard in read.ts.
+		const file = path.join(dir, `${toolCallId}.txt`);
+		await fs.writeFile(file, "hello\n");
 		const result = await readTool.execute(toolCallId, { path: file }, undefined, undefined, { cwd: dir });
 		return (result.details as { readGroup?: string }).readGroup;
 	};
@@ -1111,6 +1126,70 @@ test("read-group tracker: stamping, breaks, and session scoping", async () => {
 	await emit("tool_call", { toolName: "read" });
 	await emit("tool_call", { toolName: "read", toolCallId: "f-2" });
 	assert.notEqual(await readGroup("f-2"), f1);
+});
+
+test("read: rejects reads beyond the configured limit and allows pagination", async () => {
+	// Read the private setting from read.ts so this test follows configuration changes without exporting it.
+	const readSource = await fs.readFile(new URL("../src/tools/read.ts", import.meta.url), "utf8");
+	const limitMatch = readSource.match(/const MAX_CONSECUTIVE_READS = (\d+);/);
+	assert.ok(limitMatch, "MAX_CONSECUTIVE_READS is defined in read.ts");
+	const maxConsecutiveReads = Number(limitMatch[1]);
+	// The guard is deliberately owned by read.ts and stored process-globally.
+	const readLoop = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("omp-tools.read-loop.v1")] as {
+		target?: string;
+		count: number;
+	};
+	readLoop.target = undefined;
+	readLoop.count = 0;
+
+	delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("omp-tools.contract.v1")];
+	const handlers = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
+	const tools: Array<{ name: string; execute?: (...args: never[]) => Promise<{ details?: object }> }> = [];
+	const fakePi = {
+		registerTool: (def: { name: string; execute?: (...args: never[]) => Promise<{ details?: object }> }) => tools.push(def),
+		on: (event: string, handler: (event: unknown, ctx?: unknown) => unknown) => {
+			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+		},
+	};
+	const { registerRead } = await import("../src/register.ts");
+	await registerRead(fakePi as never);
+	const readTool = tools.find(tool => tool.name === "read") as
+		| { execute: (id: string, params: { path: string }, s?: unknown, u?: unknown, ctx?: object) => Promise<{ details?: object }> }
+		| undefined;
+	assert.ok(readTool, "read tool registered");
+	const dir = await makeTempDir();
+	const file = path.join(dir, "loop.txt");
+	const otherFile = path.join(dir, "other.txt");
+	await fs.writeFile(file, Array.from({ length: 1000 }, (_, i) => `line-${i + 1}`).join("\n"));
+	await fs.writeFile(otherFile, "another file");
+	const ctx = { cwd: dir, sessionManager: { getSessionId: () => "read-loop-session-A" } };
+	const ctxB = { cwd: dir, sessionManager: { getSessionId: () => "read-loop-session-B" } };
+	let sequence = 0;
+	const read = async (target: string, context: object = ctx) => {
+		const id = `read-loop-${++sequence}`;
+		return readTool.execute(id, { path: target }, undefined, undefined, context);
+	};
+
+	for (let i = 0; i < maxConsecutiveReads; i++) await read(file);
+	await assert.rejects(
+		() => read(file),
+		new RegExp(`Read declined: .* has been read more than ${maxConsecutiveReads} times in a row\\. The read tool reads 300 lines by default\\. Paginate with line-range selectors`),
+	);
+
+	// Different ranges are separate pages and do not trigger the guard.
+	for (let i = 0; i <= maxConsecutiveReads; i++)
+		await read(i % 2 === 0 ? `${file}:301-600` : `${file}:601-900`);
+
+	// The counter is process-global, not session-scoped.
+	for (let i = 0; i < maxConsecutiveReads; i++) await read(file);
+	await assert.rejects(() => read(file, ctxB), /Read declined/);
+
+	// Reading a different target starts a new consecutive-read sequence.
+	await read(otherFile);
+
+	for (let i = 0; i < maxConsecutiveReads; i++) await read(file);
+
+	await assert.rejects(() => read(file), /Read declined/);
 });
 
 test("renderers: reads collapse into one Read (N) widget without invalidate recursion", async () => {
